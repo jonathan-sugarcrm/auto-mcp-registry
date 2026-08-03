@@ -1,8 +1,9 @@
 # auto-mcp-registry — Functional Specification
 
-Status: draft, derived from stakeholder Q&A on 2026-08-03. Sections marked
-`Open decision` are recommendations, not settled — the author explicitly
-delegated these and should push back on the PR if the recommendation is wrong.
+Status: draft, derived from stakeholder Q&A on 2026-08-03 and revised
+2026-08-03 after further discussion. Sections marked `Open decision` are
+recommendations, not settled — the author explicitly delegated these and
+should push back on the PR if the recommendation is wrong.
 
 ## 1. Problem statement
 
@@ -13,8 +14,11 @@ config. `auto-mcp-registry` is a local-machine registry + orchestrator that:
 
 - catalogs MCP servers a developer wants available, via a git-managed config file,
 - manages their runtime lifecycle (spawn, stop, health-check, auto-restart),
-- fronts them behind a single aggregation point so Claude Code/Desktop only
-  ever needs **one** MCP entry, no matter how many backend servers exist.
+- fronts each backend through a reverse proxy that Claude Code/Desktop
+  connects to per-server (one manually-added config entry per backend —
+  never auto-edited by this tool),
+- publishes a live, machine-readable catalog of every tool available across
+  all registered backends.
 
 ## 2. Users & environment
 
@@ -89,36 +93,97 @@ all represented as explicit, coexisting options rather than one chosen mode.
 - Injection differs by transport, since these are not interchangeable:
   - `process` / `container` (stdio or local HTTP): secret is resolved to an
     **environment variable** at spawn time.
-  - `remote` (Streamable HTTP backend the aggregator calls into): secret is
-    resolved to a **header** injected by the aggregator on each request.
+  - `remote` (Streamable HTTP backend the proxy calls into): secret is
+    resolved to a **header** injected by the proxy on each request.
 
-### 3.4 Aggregator (the "proxy")
+### 3.4 Reverse proxy
 
-**Open decision (recommended: MCP aggregator, not an HTTP reverse proxy).**
+**Decision: reverse proxy, not an MCP aggregator.** Each registered backend
+stays a distinct MCP connection from Claude's point of view — Claude sees
+per-server health and capabilities natively, and one backend going down
+doesn't require synthesizing a partial-failure state for the others. The
+cost is one Claude config entry per backend instead of one for the whole
+registry; at v1 scale (under 10 servers) that's a small, one-time cost the
+author confirmed is acceptable.
 
-Two confirmed constraints combine to rule out simple routing:
+**Routing scheme (default: path-based, single port).** Each backend is
+exposed at `http://localhost:<proxy-port>/servers/<name>`. This was left
+open in the original Q&A; path-based is the default here because
+port-per-server means the port a given server lives on can shift as
+backends are added/removed, which is a moving target in Claude's config.
+Port-per-server remains an option if path-based framing turns out to be a
+problem for a given transport.
 
-- Claude Code/Desktop must see traffic through **one endpoint** ("single
-  endpoint, many servers").
-- The tool must **not** write to Claude's own MCP config ("registry is
-  separate" — no auto-editing `.claude.json` / `claude_desktop_config.json`).
+The proxy has two responsibilities that are easy to conflate — **data
+plane** (forwarding actual tool calls) and **control plane** (introspecting
+backends to build the tools catalog, §3.6). They have different protocol
+requirements per transport:
 
-Path-based routing (`/server-name/`) or port-per-server would each require
-adding N entries to Claude's config — exactly what the second constraint
-rules out. So the aggregator must itself **be** a single MCP server (one
-Claude config entry, added manually once) that internally holds N MCP client
-connections to the backends, and:
+- **`streamable-http` backends:** data plane is largely pass-through. The
+  control plane opens a *second*, independent MCP client session per
+  backend purely for introspection (`tools/list`, subscribing to
+  `notifications/tools/list_changed`) — cheap, since HTTP allows multiple
+  concurrent sessions.
+- **`stdio` backends:** there is only one stdin/stdout pair per process, so
+  a second control-plane connection isn't possible — the proxy cannot open
+  an independent session without a second process. Instead, the proxy
+  captures the tool list once at backend startup (during the `initialize`
+  handshake it already performs to bridge stdio↔HTTP for Claude's own
+  traffic) and updates it only if a `notifications/tools/list_changed`
+  arrives on that same connection while forwarding Claude's traffic. This
+  means stdio backends' catalog entries can lag a live backend-side tool
+  change until Claude happens to reconnect or the change notification
+  arrives — that's a stdio protocol limitation, not a proxy design gap.
 
-- on startup / backend registration, calls `tools/list` on each backend and
-  re-exposes their tools under a namespaced name (e.g. `github__create_issue`)
-  to avoid collisions,
-- forwards `tools/call` for a namespaced tool to the correct backend client
-  and returns its result,
-- forwards capability negotiation and relevant notifications per backend.
+This means the proxy is not purely a dumb byte-shuttle: for `stdio` it needs
+enough JSON-RPC awareness to read the `initialize` response and watch for
+one specific notification type, even though it never originates MCP server
+or client semantics itself the way an aggregator would.
 
-A plain HTTP path-based reverse proxy is out of scope for v1 as the *primary*
-mechanism, but may exist later as a secondary surface for non-Claude HTTP
-consumers if a need arises — not required now.
+### 3.6 Tools catalog (published JSON)
+
+Machine-readable document listing every tool available across all
+registered, healthy-or-unhealthy backends — for other tooling to consume,
+not primarily a human-facing doc.
+
+- **Published:** served over HTTP by the proxy process, e.g.
+  `GET /tools.json`. Reflects live state; requires the proxy to be running.
+- **Refresh:** live — updated whenever a backend is added/removed, changes
+  health state, or emits `notifications/tools/list_changed` (subject to the
+  stdio limitation in §3.4).
+- **Contract:**
+  - `schemaVersion` field, so consumers can detect breaking shape changes.
+  - A backend that is down does **not** have its tools removed from the
+    document — a machine consumer must be able to tell "temporarily
+    unhealthy" apart from "deregistered." Down backends keep their last-known
+    tool list with `status: "unhealthy"` on the backend entry; deregistered
+    backends (removed from the manifest) are dropped entirely on next
+    refresh.
+
+Illustrative shape:
+
+```json
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-08-03T12:00:00Z",
+  "servers": [
+    {
+      "name": "github",
+      "status": "healthy",
+      "tools": [
+        { "name": "create_issue", "description": "..." }
+      ]
+    },
+    {
+      "name": "internal-crm",
+      "status": "unhealthy",
+      "tools": [
+        { "name": "lookup_account", "description": "..." }
+      ]
+    }
+  ]
+}
+```
 
 ### 3.5 CLI
 
@@ -132,8 +197,9 @@ Minimum verbs for v1:
 
 ## 4. Transports supported (backends)
 
-- `stdio` (via bridging into the aggregator's MCP client connections)
-- `streamable-http` (current MCP HTTP transport spec)
+- `stdio` (bridged to HTTP by the proxy; see §3.4 for the control-plane
+  caveat on this transport)
+- `streamable-http` (current MCP HTTP transport spec, largely pass-through)
 
 Legacy SSE transport is out of scope for v1 (not selected).
 
@@ -141,19 +207,25 @@ Legacy SSE transport is out of scope for v1 (not selected).
 
 **Open decision (recommended: TypeScript/Node).**
 
-The aggregator is the crux: it must implement full MCP client *and* server
-protocol semantics (capability negotiation, tool listing/caching, session
-per backend, notifications) — not just byte-shuttling a proxy would need.
-The official MCP SDK is most mature in TypeScript for both client and server
-roles. Go would give a nicer single-binary CLI distribution story, but the
-protocol-semantics gap on the aggregator side outweighs that for v1. Author
-should confirm or override before implementation starts.
+The reverse proxy still needs partial MCP client semantics — reading the
+`initialize` handshake and watching for `notifications/tools/list_changed`
+on `stdio` backends, and running independent introspection sessions against
+`streamable-http` backends for §3.6 — even though it no longer needs to
+implement the MCP *server* role Claude sees (Claude talks to each backend's
+native protocol through the proxy, not to a synthesized one). The official
+MCP SDK's client-side maturity is still strongest in TypeScript, which is
+the basis for the recommendation; this is a lighter argument than the one
+that motivated the original aggregator-era recommendation, so it's still
+open for the author to override, e.g. in favor of Go for single-binary CLI
+distribution if the proxy's MCP-client needs turn out to be thin enough in
+practice.
 
 ## 6. Explicit non-goals (v1)
 
 - No shared/hosted registry, no multi-user auth.
 - No auto-editing of Claude Code/Desktop config files.
-- No plain HTTP path-based reverse proxy as the primary access mechanism.
+- No MCP aggregator that presents all backends as a single synthesized
+  MCP server to Claude.
 - No SSE transport support.
 - No secrets backends other than 1Password.
 
@@ -161,5 +233,5 @@ should confirm or override before implementation starts.
 
 | Area | Recommendation | Needs confirmation |
 |---|---|---|
-| Aggregation model | MCP aggregator (not HTTP proxy) | Yes |
 | Implementation language | TypeScript/Node | Yes |
+| Port-per-server vs. path-based routing | Path-based (`/servers/<name>`) | No — default, revisit only if it proves unworkable |
